@@ -1,0 +1,38 @@
+{
+  "name": "agent-autoloop-wecom",
+  "version": "0.1.0",
+  "private": false,
+  "description": "企业微信智能机器人（长连接 API 模式）通道，把 agent-autoloop 的卡片发到企微，点按钮或回序号拍板，也可直接发消息对话。免保活、无需公网地址。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xuanyuanli/agent-autoloop-wecom.git"
+  },
+  "homepage": "https://github.com/xuanyuanli/agent-autoloop-wecom#readme",
+  "bugs": {
+    "url": "https://github.com/xuanyuanli/agent-autoloop-wecom/issues"
+  },
+  "keywords": [
+    "agent-autoloop",
+    "wecom",
+    "wework",
+    "enterprise-wechat",
+    "aibot",
+    "websocket",
+    "agent"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "typecheck": "tsc -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.5.0",
+    "typescript": "^5.8.0",
+    "ws": "^8.18.0"
+  }
+}

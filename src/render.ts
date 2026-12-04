@@ -22,7 +22,21 @@ export type CardView = {
 
 export type OpenCard = { id: number; options: string[]; ref: string; title?: string; rule?: string };
 
+export const DEFAULT_CHAT_RULES = ["企微对话", "微信对话"] as const;
+
+export type RenderOptions = {
+  chatRules?: readonly string[];
+};
+
 const clip = (text: string, max: number) => ([...text].length <= max ? text : [...text].slice(0, max - 1).join("") + "…");
+
+export function isChatCard(card: Pick<CardView, "kind" | "rule">, opts?: RenderOptions) {
+  if (card.kind !== "notice") return false;
+  const rule = card.rule?.trim();
+  if (!rule) return false;
+  const rules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
+  return rules.includes(rule);
+}
 
 export function taskId(card: { id: number; version: number }) {
   return `al-${card.id}-v${card.version}`;
@@ -38,13 +52,34 @@ export function waitingForChoice(card: CardView) {
   return chosen ? `你选了「${chosen}」，后台任务执行中，请等待` : "后台任务执行中，请等待";
 }
 
-/** A reference header so every message says which card it is about: "#53 · 标题". */
+/** A reference header so automated cards say which card they are about: "#53 标题". */
 function refPlain(card: CardView) {
   const title = card.title.trim();
   return `#${card.id}${title ? ` ${clip(title, 24)}` : ""}`;
 }
 function refLine(card: CardView) {
   return `**${refPlain(card)}**`;
+}
+
+/** Daily chat replies speak directly without card numbers or rule-name headers (matching agent-autoloop-wechat). */
+function chatSpokenText(card: CardView) {
+  const title = card.title.trim();
+  const text = card.text.trim();
+  const hidden = !title || title === "回复" || (card.rule != null && title === card.rule.trim());
+  if (text && (hidden || text.startsWith(title))) return text;
+  if (title && text) return `**${title.replace(/^\*\*|\*\*$/g, "")}**\n\n${text}`;
+  return text || title;
+}
+
+/** Automated task report header so scheduled/delegated reports stand apart visually from daily chat. */
+function reportHeader(card: CardView) {
+  const rule = card.rule?.trim();
+  const title = card.title.trim();
+  if (rule && title && title !== rule) {
+    return `> 📋 **${rule}** · #${card.id}\n\n**${title.replace(/^\*\*|\*\*$/g, "")}**`;
+  }
+  if (rule) return `> 📋 **${rule}** · #${card.id}`;
+  return refLine(card);
 }
 
 /** The outcome words alone (no reference), for composing messages. */
@@ -60,8 +95,8 @@ export function followUp(card: CardView) {
   return body ? `${refPlain(card)} · ${body}` : "";
 }
 
-/** Full Markdown form: reference header, text, numbered options, and the reply forms accepted. */
-export function renderMarkdown(card: CardView) {
+/** Full Markdown form: daily chat speaks plainly; automated reports carry a report header; open asks show options. */
+export function renderMarkdown(card: CardView, opts?: RenderOptions) {
   if (card.kind === "ask" && card.state === "open" && card.options.length) {
     const example = Math.min(2, card.options.length);
     const options = card.options.map((option, index) => `${index + 1}. ${option}${index === card.recommend ? "（推荐）" : ""}`);
@@ -70,7 +105,11 @@ export function renderMarkdown(card: CardView) {
       `- \`#${card.id} ${example}\``,
       `- \`#${card.id} ${example} 补充说明\``,
     ];
+    const rule = card.rule?.trim();
+    const chatRules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
+    const badge = rule && !chatRules.includes(rule) ? `> ⚖️ **${rule}** · 待拍板` : "";
     return [
+      badge,
       refLine(card),
       card.text.trim(),
       options.join("\n"),
@@ -83,7 +122,10 @@ export function renderMarkdown(card: CardView) {
   }
   if (card.kind === "notice" && card.title.trim() === "回复") return "";
   const outcome = card.state === "open" ? "" : followUpBody(card);
-  return [refLine(card), card.text.trim(), outcome].filter(Boolean).join("\n\n");
+  if (isChatCard(card, opts)) {
+    return [chatSpokenText(card), outcome].filter(Boolean).join("\n\n");
+  }
+  return [reportHeader(card), card.text.trim(), outcome].filter(Boolean).join("\n\n");
 }
 
 /** Whether a card fits the button form: short title/text/options, at most 6 buttons. */
@@ -96,8 +138,20 @@ export function fitsButtonCard(card: CardView) {
   return card.options.every((option) => [...option].length <= 24);
 }
 
+/** Strip Markdown markers for template_card quote_area, which WeCom renders as plain text. */
+function plainQuoteText(text: string) {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/^[ \t]*---+[ \t]*$/gm, "")
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, "")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 /** button_interaction template card. Buttons carry the choice; full options listed in sub_title_text. */
-export function buildButtonCard(card: CardView) {
+export function buildButtonCard(card: CardView, opts?: RenderOptions) {
   const numbered = card.options.map((option, index) => `${index + 1}. ${option}${index === card.recommend ? "（推荐）" : ""}`).join("\n");
   // WeCom renders only ~4 characters of a button label, so buttons carry just the number;
   // the full numbered options are listed in sub_title_text right above them.
@@ -105,14 +159,18 @@ export function buildButtonCard(card: CardView) {
     text: `${index + 1}`,
     key: `choice-${index}`,
   }));
+  const rule = card.rule?.trim();
+  const chatRules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
+  const source = rule && !chatRules.includes(rule) ? `${rule} · ` : "";
   const template_card: Record<string, unknown> = {
     card_type: "button_interaction",
-    main_title: { title: clip(card.title.trim(), 26), desc: `卡片 #${card.id} · 点按钮拍板` },
+    main_title: { title: clip(card.title.trim(), 26), desc: `${source}卡片 #${card.id} · 点按钮拍板` },
     sub_title_text: numbered,
     button_list: buttons,
     task_id: taskId(card),
   };
-  if (card.text.trim()) template_card.quote_area = { type: 0, title: "详情", quote_text: card.text.trim() };
+  const quote = plainQuoteText(card.text);
+  if (quote) template_card.quote_area = { type: 0, title: "详情", quote_text: quote };
   return template_card;
 }
 

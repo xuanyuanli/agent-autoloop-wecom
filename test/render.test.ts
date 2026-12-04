@@ -47,3 +47,38 @@ test("markdown ask shows reference and reply forms", () => {
 test("long markdown splits", () => {
   assert.ok(splitText("a".repeat(4000)).length > 1);
 });
+test("daily chat notice renders plainly without #id or rule header", () => {
+  const plain = renderMarkdown(card({
+    id: 93, kind: "notice", state: "closed", rule: "企微对话",
+    title: "企微对话", text: "在，有什么需要我处理？", options: [],
+  }));
+  assert.equal(plain, "在，有什么需要我处理？");
+
+  const multi = renderMarkdown(card({
+    id: 94, kind: "notice", state: "closed", rule: "企微对话",
+    title: "第一行摘要", text: "第一行摘要\n\n第二段详情。", options: [],
+  }));
+  assert.equal(multi, "第一行摘要\n\n第二段详情。");
+
+  const titled = renderMarkdown(card({
+    id: 95, kind: "notice", state: "closed", rule: "微信对话",
+    title: "补充说明", text: "详细内容", options: [],
+  }));
+  assert.equal(titled, "**补充说明**\n\n详细内容");
+});
+test("automated task report notice carries clear report badge and #id", () => {
+  const report = renderMarkdown(card({
+    id: 96, kind: "notice", state: "closed", rule: "CTO助理汇总",
+    title: "今日巡检无故障", text: "线上一切正常。", options: [],
+  }));
+  assert.equal(report, "> 📋 **CTO助理汇总** · #96\n\n**今日巡检无故障**\n\n线上一切正常。");
+});
+test("automated ask button card includes rule label in desc and strips markdown in quote_area", () => {
+  const c = buildButtonCard(card({
+    id: 12,
+    rule: "CTO助理汇总",
+    text: "概况正常。\n\n---\n\n**需决定**\n- 检查 `nginx.conf` 配置",
+  }));
+  assert.equal((c.main_title as any).desc, "CTO助理汇总 · 卡片 #12 · 点按钮拍板");
+  assert.equal((c.quote_area as any).quote_text, "概况正常。\n\n需决定\n- 检查 nginx.conf 配置");
+});

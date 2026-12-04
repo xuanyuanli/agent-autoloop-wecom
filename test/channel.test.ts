@@ -171,6 +171,14 @@ test("wecom channel end-to-end against fake hub and fake WeCom server", async ()
     await sleep(200);
     assert.equal(events.length, before);
 
+    // daily chat notice renders plainly (no #id / rule prefix)
+    cardQueue.push({ id: 4, version: 1, ref: null, kind: "notice", state: "closed", rule: "企微对话", title: "企微对话", text: "在，有什么事？", options: [], recommend: null, choice: null, answer: null, result: null, link: null });
+    await waitFor(() => sentFrames.some((f) => f.cmd === "aibot_send_msg" && f.body?.markdown?.content === "在，有什么事？"), "plain chat notice");
+
+    // automated task report carries report badge and #id
+    cardQueue.push({ id: 5, version: 1, ref: null, kind: "notice", state: "closed", rule: "CTO助理汇总", title: "今早巡检无故障", text: "一切正常。", options: [], recommend: null, choice: null, answer: null, result: null, link: null });
+    await waitFor(() => sentFrames.some((f) => f.cmd === "aibot_send_msg" && f.body?.markdown?.content?.includes("CTO助理汇总") && f.body.markdown.content.includes("#5")), "automated report notice");
+
     // done follow-up carries reference
     cardQueue.push({ id: 1, version: 3, ref: "wecom-1", kind: "ask", state: "done", title: "选一个颜色", text: "试跑。", options: ["蓝色", "绿色"], recommend: 0, choice: 1, answer: null, result: "你选了绿色，试跑通过", link: null });
     await waitFor(() => sentFrames.some((f) => f.cmd === "aibot_send_msg" && f.body?.msgtype === "markdown" && f.body.markdown.content.includes("#1 选一个颜色 · 已执行：你选了绿色")), "referenced follow-up");

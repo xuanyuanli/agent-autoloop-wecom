@@ -15,7 +15,7 @@ import { createConnection, type Frame } from "./src/ws.ts";
 import {
   buildButtonCard, buildSettledCard, fitsButtonCard, followUp, isRedundantSummary,
   parseAnswer, recordSpoken, renderMarkdown, splitText, taskId,
-  type CardView, type OpenCard,
+  type CardView, type OpenCard, type RenderOptions,
 } from "./src/render.ts";
 import { downloadMedia, pruneOldMedia, type MediaResult } from "./src/media.ts";
 import { createStateWriter, readState, statePath, type Held } from "./src/state.ts";
@@ -66,6 +66,11 @@ export default async function wecom({ hub, options, log, signal }: Context) {
   const file = str(options.state) || statePath();
   const mediaDir = str(options.mediaDir) || path.join(path.dirname(file), "wecom-media");
   const cardMode = str(options.cards) || "auto";
+  const renderOpts: RenderOptions | undefined = Array.isArray(options.chatRules)
+    ? { chatRules: options.chatRules.filter((x): x is string => typeof x === "string" && x.trim().length > 0) }
+    : str(options.chatRule)
+      ? { chatRules: [str(options.chatRule)] }
+      : undefined;
   const update = createStateWriter(file);
   void pruneOldMedia(mediaDir).catch(() => {});
 
@@ -106,9 +111,9 @@ export default async function wecom({ hub, options, log, signal }: Context) {
         if (card.state === "open") {
           const useButtons = cardMode !== "text" && fitsButtonCard(card);
           if (useButtons) {
-            await sendTemplateCard(buildButtonCard(card));
+            await sendTemplateCard(buildButtonCard(card, renderOpts));
           } else {
-            await sendMarkdown(renderMarkdown(card));
+            await sendMarkdown(renderMarkdown(card, renderOpts));
           }
         } else {
           // A state change. WeCom cannot edit a sent bubble outside the 5s click window, so a
@@ -116,7 +121,7 @@ export default async function wecom({ hub, options, log, signal }: Context) {
           if (recentlyUpdated.has(card.id) && card.state === "decided") {
             recentlyUpdated.delete(card.id);
           } else {
-            const body = followUp(card) || renderMarkdown(card);
+            const body = followUp(card) || renderMarkdown(card, renderOpts);
             if (body) await sendMarkdown(body);
             if (card.state === "done" || card.state === "closed") recentlyUpdated.delete(card.id);
           }

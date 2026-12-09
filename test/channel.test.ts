@@ -150,9 +150,19 @@ test("wecom channel end-to-end against fake hub and fake WeCom server", async ()
     await waitFor(() => events.some((e) => e.type === "wecom.message"), "chat event");
     assert.equal(events.find((e) => e.type === "wecom.message").id, "m3");
 
-    // long ask -> markdown fallback
-    cardQueue.push({ id: 3, version: 1, ref: null, kind: "ask", state: "open", title: "长决策", text: "背景说明。".repeat(120), options: ["方案一", "方案二"], recommend: 1, choice: null, answer: null, result: null, link: null });
-    await waitFor(() => sentFrames.some((f) => f.cmd === "aibot_send_msg" && f.body?.msgtype === "markdown" && f.body.markdown.content.includes("怎么回复")), "markdown fallback");
+    // long-detail ask -> full markdown detail prelude + compact button card (no quote truncation)
+    const longDetail = "背景说明。".repeat(120);
+    cardQueue.push({ id: 3, version: 1, ref: null, kind: "ask", state: "open", rule: "CTO助理汇总", title: "长决策", text: longDetail, options: ["方案一", "方案二"], recommend: 1, choice: null, answer: null, result: null, link: null });
+    await waitFor(() => delivered.some((d) => d.card === 3), "delivered 3");
+    const detailIdx = sentFrames.findIndex((f) => f.cmd === "aibot_send_msg" && f.body?.msgtype === "markdown" && f.body.markdown.content.includes(longDetail));
+    const compactIdx = sentFrames.findIndex((f) => f.cmd === "aibot_send_msg" && f.body?.msgtype === "template_card" && f.body.template_card.task_id === "al-3-v1");
+    assert.ok(detailIdx >= 0 && compactIdx > detailIdx, "detail markdown precedes compact button card");
+    assert.equal("quote_area" in sentFrames[compactIdx].body.template_card, false);
+    assert.match(sentFrames[compactIdx].body.template_card.main_title.desc, /详情见上条/);
+
+    // too many options (>6) -> pure markdown fallback with reply guide
+    cardQueue.push({ id: 6, version: 1, ref: null, kind: "ask", state: "open", title: "多选决策", text: "选一个。", options: ["A", "B", "C", "D", "E", "F", "G"], recommend: 0, choice: null, answer: null, result: null, link: null });
+    await waitFor(() => sentFrames.some((f) => f.cmd === "aibot_send_msg" && f.body?.msgtype === "markdown" && f.body.markdown.content.includes("#6 多选决策") && f.body.markdown.content.includes("怎么回复")), "markdown fallback");
 
     // media -> download/decrypt/hold, then text composes detail
     push({ cmd: "aibot_msg_callback", headers: { req_id: "m4" }, body: { msgid: "m4", aibotid: "BOT", chattype: "single", from: { userid: "USER" }, msgtype: "image", image: { url: `${hubUrl}/media`, aeskey } } });
@@ -164,6 +174,11 @@ test("wecom channel end-to-end against fake hub and fake WeCom server", async ()
     const mediaPath = /-> (.+)$/.exec(mediaLine)?.[1]?.trim();
     assert.ok(mediaPath, "media path in detail");
     assert.equal((await readFile(mediaPath!)).toString(), "PNG-IMAGE-BYTES-FOR-TEST");
+
+    // enter_chat stays silent by default (no daily welcome spam)
+    push({ cmd: "aibot_event_callback", headers: { req_id: "evt-enter" }, body: { msgid: "e-enter", aibotid: "BOT", chattype: "single", from: { userid: "USER" }, msgtype: "event", event: { eventtype: "enter_chat" } } });
+    await sleep(150);
+    assert.equal(sentFrames.some((f) => f.cmd === "aibot_respond_welcome_msg"), false);
 
     // other senders ignored
     const before = events.length;

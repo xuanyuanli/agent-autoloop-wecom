@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseAnswer, fitsButtonCard, buildButtonCard, followUp, renderMarkdown, splitText } from "../src/render.ts";
+import {
+  parseAnswer, fitsButtonCard, fitsQuoteArea, buildButtonCard, followUp, renderAskDetail, renderMarkdown, splitText,
+} from "../src/render.ts";
 
 const card = (over: Record<string, unknown> = {}) => ({
   id: 1, version: 1, kind: "ask" as const, state: "open" as const,
@@ -24,11 +26,22 @@ test("bare number ignored when several cards open", () => {
 test("exact option words answer", () => {
   assert.deepEqual(parseAnswer("绿色", open), { card: 1, choice: 1 });
 });
-test("short card fits button form", () => {
+test("short card fits button form and quote area", () => {
   assert.equal(fitsButtonCard(card()), true);
+  assert.equal(fitsQuoteArea("试试"), true);
 });
-test("long text falls back to markdown", () => {
-  assert.equal(fitsButtonCard(card({ text: "x".repeat(600) })), false);
+test("long or multi-line text does not fit quote area but card still allows buttons", () => {
+  assert.equal(fitsButtonCard(card({ text: "x".repeat(600) })), true);
+  assert.equal(fitsQuoteArea("x".repeat(60)), false);
+  assert.equal(fitsQuoteArea("第一行\n第二行\n第三行"), false);
+  assert.equal(fitsButtonCard(card({ options: ["a", "b", "c", "d", "e", "f", "g"] })), false);
+});
+test("separateDetail mode omits quote_area and points to preceding detail message", () => {
+  const detail = renderAskDetail(card({ id: 109, rule: "CTO助理汇总", title: "3项已定案待办", text: "第一项\n第二项\n第三项" }));
+  assert.equal(detail, "> ⚖️ **CTO助理汇总** · #109 · 决策详情\n\n**3项已定案待办**\n\n第一项\n第二项\n第三项");
+  const c = buildButtonCard(card({ id: 109, rule: "CTO助理汇总", title: "3项已定案待办", text: "第一项\n第二项\n第三项" }), { separateDetail: true });
+  assert.equal((c.main_title as any).desc, "CTO助理汇总 · 卡片 #109 · 详情见上条，点按钮拍板");
+  assert.equal("quote_area" in c, false);
 });
 test("buttons carry numbers and a stable task_id", () => {
   const c = buildButtonCard(card());

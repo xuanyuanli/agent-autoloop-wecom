@@ -1,7 +1,10 @@
 // Card rendering and reply parsing for the WeCom smart-bot channel.
-// Two forms: a button_interaction template card when everything fits the card's short fields,
-// otherwise a full Markdown message with numbered options (the WeChat-style fallback, no info loss).
-// Numeric replies ("2", "#12 2", "#12 2 补充说明") work in both forms.
+// Three forms for open asks:
+// 1. Short detail (fits WeCom's 3-line quote_area) -> single button_interaction template card.
+// 2. Long detail with button-compatible title/options -> full Markdown detail followed by a
+//    compact button card (so nothing is truncated while one-click voting stays available).
+// 3. Incompatible title/options (or cards="text") -> full Markdown with numbered options.
+// Numeric replies ("2", "#12 2", "#12 2 补充说明") work in all forms.
 
 export type CardView = {
   id: number;
@@ -27,6 +30,11 @@ export const DEFAULT_CHAT_RULES = ["企微对话", "微信对话"] as const;
 export type RenderOptions = {
   chatRules?: readonly string[];
 };
+
+// WeCom clients visually truncate template_card.quote_area at ~3 lines (~45-55 CJK chars)
+// with no way to expand. Anything longer or multi-line goes out as full Markdown first.
+const QUOTE_MAX_CHARS = 45;
+const QUOTE_MAX_LINES = 2;
 
 const clip = (text: string, max: number) => ([...text].length <= max ? text : [...text].slice(0, max - 1).join("") + "…");
 
@@ -128,14 +136,31 @@ export function renderMarkdown(card: CardView, opts?: RenderOptions) {
   return [reportHeader(card), card.text.trim(), outcome].filter(Boolean).join("\n\n");
 }
 
-/** Whether a card fits the button form: short title/text/options, at most 6 buttons. */
+/** Whether an open ask's title and options fit the button_interaction template card. */
 export function fitsButtonCard(card: CardView) {
   if (card.state !== "open" || !card.options.length || card.options.length > 6) return false;
   if ([...card.title.trim()].length > 26) return false;
-  if ([...card.text.trim()].length > 500) return false;
   const numbered = card.options.map((option, index) => `${index + 1}. ${option}${index === card.recommend ? "（推荐）" : ""}`).join("\n");
   if ([...numbered].length > 112) return false;
   return card.options.every((option) => [...option].length <= 24);
+}
+
+/** Whether card.text fits inside WeCom's 3-line quote_area without client-side truncation. */
+export function fitsQuoteArea(text: string) {
+  const quote = plainQuoteText(text);
+  if (!quote) return true;
+  if ([...quote].length > QUOTE_MAX_CHARS) return false;
+  return quote.split("\n").length <= QUOTE_MAX_LINES;
+}
+
+/** Full Markdown detail message sent right before a compact button card when quote_area would clip. */
+export function renderAskDetail(card: CardView, opts?: RenderOptions) {
+  const rule = card.rule?.trim();
+  const chatRules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
+  const header = rule && !chatRules.includes(rule)
+    ? `> ⚖️ **${rule}** · #${card.id} · 决策详情\n\n**${card.title.trim().replace(/^\*\*|\*\*$/g, "")}**`
+    : refLine(card);
+  return [header, card.text.trim()].filter(Boolean).join("\n\n");
 }
 
 /** Strip Markdown markers for template_card quote_area, which WeCom renders as plain text. */
@@ -151,7 +176,7 @@ function plainQuoteText(text: string) {
 }
 
 /** button_interaction template card. Buttons carry the choice; full options listed in sub_title_text. */
-export function buildButtonCard(card: CardView, opts?: RenderOptions) {
+export function buildButtonCard(card: CardView, opts?: RenderOptions & { separateDetail?: boolean }) {
   const numbered = card.options.map((option, index) => `${index + 1}. ${option}${index === card.recommend ? "（推荐）" : ""}`).join("\n");
   // WeCom renders only ~4 characters of a button label, so buttons carry just the number;
   // the full numbered options are listed in sub_title_text right above them.
@@ -162,15 +187,18 @@ export function buildButtonCard(card: CardView, opts?: RenderOptions) {
   const rule = card.rule?.trim();
   const chatRules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
   const source = rule && !chatRules.includes(rule) ? `${rule} · ` : "";
+  const hint = opts?.separateDetail ? "详情见上条，点按钮拍板" : "点按钮拍板";
   const template_card: Record<string, unknown> = {
     card_type: "button_interaction",
-    main_title: { title: clip(card.title.trim(), 26), desc: `${source}卡片 #${card.id} · 点按钮拍板` },
+    main_title: { title: clip(card.title.trim(), 26), desc: `${source}卡片 #${card.id} · ${hint}` },
     sub_title_text: numbered,
     button_list: buttons,
     task_id: taskId(card),
   };
-  const quote = plainQuoteText(card.text);
-  if (quote) template_card.quote_area = { type: 0, title: "详情", quote_text: quote };
+  if (!opts?.separateDetail) {
+    const quote = plainQuoteText(card.text);
+    if (quote) template_card.quote_area = { type: 0, title: "详情", quote_text: quote };
+  }
   return template_card;
 }
 

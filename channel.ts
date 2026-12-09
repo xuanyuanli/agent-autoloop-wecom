@@ -13,8 +13,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createConnection, type Frame } from "./src/ws.ts";
 import {
-  buildButtonCard, buildSettledCard, fitsButtonCard, followUp, isRedundantSummary,
-  parseAnswer, recordSpoken, renderMarkdown, splitText, taskId,
+  buildButtonCard, buildSettledCard, fitsButtonCard, fitsQuoteArea, followUp, isRedundantSummary,
+  parseAnswer, recordSpoken, renderAskDetail, renderMarkdown, splitText, taskId,
   type CardView, type OpenCard, type RenderOptions,
 } from "./src/render.ts";
 import { downloadMedia, pruneOldMedia, type MediaResult } from "./src/media.ts";
@@ -33,7 +33,6 @@ type Context = {
 };
 
 const WAITING = "等待后续文字指令";
-const WELCOME = "已连接。直接发消息给我即可对话；决策卡片点按钮拍板，也可以回序号（如 2 或 #12 2）。";
 const DEFAULT_WS = "wss://openws.work.weixin.qq.com";
 
 const sleep = (ms: number, signal: AbortSignal) =>
@@ -66,6 +65,7 @@ export default async function wecom({ hub, options, log, signal }: Context) {
   const file = str(options.state) || statePath();
   const mediaDir = str(options.mediaDir) || path.join(path.dirname(file), "wecom-media");
   const cardMode = str(options.cards) || "auto";
+  const welcome = str(options.welcome).trim();
   const renderOpts: RenderOptions | undefined = Array.isArray(options.chatRules)
     ? { chatRules: options.chatRules.filter((x): x is string => typeof x === "string" && x.trim().length > 0) }
     : str(options.chatRule)
@@ -111,7 +111,12 @@ export default async function wecom({ hub, options, log, signal }: Context) {
         if (card.state === "open") {
           const useButtons = cardMode !== "text" && fitsButtonCard(card);
           if (useButtons) {
-            await sendTemplateCard(buildButtonCard(card, renderOpts));
+            const separateDetail = !fitsQuoteArea(card.text);
+            if (separateDetail) {
+              await sendMarkdown(renderAskDetail(card, renderOpts));
+              await sleep(300, signal);
+            }
+            await sendTemplateCard(buildButtonCard(card, { ...renderOpts, separateDetail }));
           } else {
             await sendMarkdown(renderMarkdown(card, renderOpts));
           }
@@ -241,7 +246,9 @@ export default async function wecom({ hub, options, log, signal }: Context) {
     const type = str(event.eventtype);
     if (body.from?.userid && !sameUser(body.from.userid, user)) return;
     if (type === "enter_chat") {
-      await conn.request("aibot_respond_welcome_msg", { msgtype: "text", text: { content: WELCOME } }, reqId).catch(() => {});
+      if (welcome) {
+        await conn.request("aibot_respond_welcome_msg", { msgtype: "text", text: { content: welcome } }, reqId).catch(() => {});
+      }
       return;
     }
     if (type === "template_card_event") {

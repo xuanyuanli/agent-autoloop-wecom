@@ -51,6 +51,8 @@ test("buttons carry numbers and a stable task_id", () => {
 test("follow-up carries #id and title", () => {
   const f = followUp(card({ state: "closed", result: "不处理（搁置）" }));
   assert.equal(f, "#1 选颜色 · 不处理（搁置）");
+  const d = followUp(card({ state: "decided", choice: 1 }));
+  assert.equal(d, "#1 选颜色 · 你选了「绿色」，已记录，正在处理");
 });
 test("markdown ask shows reference and reply forms", () => {
   const m = renderMarkdown(card());

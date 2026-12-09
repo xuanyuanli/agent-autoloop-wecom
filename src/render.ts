@@ -57,7 +57,7 @@ function chosenOf(card: CardView) {
 
 export function waitingForChoice(card: CardView) {
   const chosen = chosenOf(card);
-  return chosen ? `你选了「${chosen}」，后台任务执行中，请等待` : "后台任务执行中，请等待";
+  return chosen ? `你选了「${chosen}」，已记录，正在处理` : "已记录选择，正在处理";
 }
 
 /** A reference header so automated cards say which card they are about: "#53 标题". */

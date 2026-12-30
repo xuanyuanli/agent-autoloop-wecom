@@ -38,12 +38,15 @@ const QUOTE_MAX_LINES = 2;
 
 const clip = (text: string, max: number) => ([...text].length <= max ? text : [...text].slice(0, max - 1).join("") + "…");
 
-export function isChatCard(card: Pick<CardView, "kind" | "rule">, opts?: RenderOptions) {
-  if (card.kind !== "notice") return false;
-  const rule = card.rule?.trim();
-  if (!rule) return false;
+export function isChatRule(rule: string | null | undefined, opts?: RenderOptions) {
+  const name = rule?.trim();
+  if (!name) return false;
   const rules = opts?.chatRules?.length ? opts.chatRules : DEFAULT_CHAT_RULES;
-  return rules.includes(rule);
+  return rules.includes(name);
+}
+
+export function isChatCard(card: Pick<CardView, "kind" | "rule">, opts?: RenderOptions) {
+  return card.kind === "notice" && isChatRule(card.rule, opts);
 }
 
 export function taskId(card: { id: number; version: number }) {

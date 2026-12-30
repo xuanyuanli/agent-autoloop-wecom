@@ -13,11 +13,12 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { createConnection, type Frame } from "./src/ws.ts";
 import {
-  buildButtonCard, buildSettledCard, fitsButtonCard, fitsQuoteArea, followUp, isRedundantSummary,
+  buildButtonCard, buildSettledCard, fitsButtonCard, fitsQuoteArea, followUp, isChatCard, isChatRule, isRedundantSummary,
   parseAnswer, recordSpoken, renderAskDetail, renderMarkdown, splitText, taskId,
   type CardView, type OpenCard, type RenderOptions,
 } from "./src/render.ts";
 import { downloadMedia, pruneOldMedia, type MediaResult } from "./src/media.ts";
+import { createProgressTracker, HANDOFF_TEXT, STREAM_MAX_MS } from "./src/progress.ts";
 import { createStateWriter, readState, statePath, type Held } from "./src/state.ts";
 
 type Context = {
@@ -64,6 +65,8 @@ export default async function wecom({ hub, options, log, signal }: Context) {
 
   const file = str(options.state) || statePath();
   const mediaDir = str(options.mediaDir) || path.join(path.dirname(file), "wecom-media");
+  const runsDir = str(options.runsDir) || path.join(path.dirname(file), "worker", "runs");
+  const streamMaxMs = typeof options.streamMaxMs === "number" && options.streamMaxMs > 0 ? options.streamMaxMs : STREAM_MAX_MS;
   const cardMode = str(options.cards) || "auto";
   const welcome = str(options.welcome).trim();
   const renderOpts: RenderOptions | undefined = Array.isArray(options.chatRules)
@@ -76,12 +79,22 @@ export default async function wecom({ hub, options, log, signal }: Context) {
 
   const recentlyUpdated = new Set<number>();
   let pushHintShown = false;
+  let cachedSourceKey = "";
 
   const conn = createConnection({
     botId, secret,
     wsUrl: str(options.wsUrl) || DEFAULT_WS,
     log, signal,
     onFrame: (frame) => void handleFrame(frame).catch((error) => log(`企微消息处理出错：${error instanceof Error ? error.message : error}`)),
+  });
+
+  const progress = createProgressTracker({
+    runsDir,
+    enabled: options.progress !== false,
+    maxStreamMs: streamMaxMs,
+    respond: (reqId, stream) => conn.request("aibot_respond_msg", { msgtype: "stream", stream }, reqId),
+    log,
+    signal,
   });
 
   await Promise.all([deliver(), conn.run()]);
@@ -108,7 +121,20 @@ export default async function wecom({ hub, options, log, signal }: Context) {
         await update((fresh) => {
           fresh.open = trackDelivery(fresh.open, card!);
         });
-        if (card.state === "open") {
+        // fyi:true notice cards arrive as state="closed" with result=null (kernel/decide.ts).
+        const isFreshNotice = card.kind === "notice" && (card.state === "open" || (card.state === "closed" && !card.result));
+        if (isFreshNotice && isChatCard(card, renderOpts)) {
+          const rendered = renderMarkdown(card, renderOpts);
+          const parts = splitText(rendered);
+          if (rendered.trim() && parts.length === 1 && await progress.tryFinishNext(rendered)) {
+            // Single-bubble stream close succeeded; skip duplicate aibot_send_msg.
+          } else {
+            if (parts.length > 1) await progress.tryFinishNext(HANDOFF_TEXT);
+            if (rendered.trim()) await sendMarkdown(rendered);
+          }
+        } else if (card.state === "open") {
+          const chatAsk = card.kind === "ask" && isChatRule(card.rule, renderOpts);
+          if (chatAsk) await progress.tryFinishNext(HANDOFF_TEXT);
           const useButtons = cardMode !== "text" && fitsButtonCard(card);
           if (useButtons) {
             const separateDetail = !fitsQuoteArea(card.text);
@@ -151,7 +177,7 @@ export default async function wecom({ hub, options, log, signal }: Context) {
     const parts = splitText(text);
     for (let i = 0; i < parts.length; i++) {
       await conn.request("aibot_send_msg", { chatid: user, chat_type: 1, msgtype: "markdown", markdown: { content: parts[i] } });
-      if (i < parts.length - 1) await sleep(1500, signal);
+      if (i < parts.length - 1) await sleep(450, signal);
     }
   }
 
@@ -205,16 +231,26 @@ export default async function wecom({ hub, options, log, signal }: Context) {
     const answer = parseAnswer(text, state.open);
     if (answer) {
       const found = state.open.find((item) => item.id === answer.card);
-      await hub.answer(answer.card, {
+      recentlyUpdated.add(answer.card);
+      const ackTask = replyText(reqId, "已收到你的选择，正在处理…");
+      const answerAndStateTask = hub.answer(answer.card, {
         choice: answer.choice,
         by: user,
         ref: found?.ref ?? `wecom-${answer.card}`,
         ...(answer.text ? { text: answer.text } : {}),
-      }).catch((error) => log(`卡片 ${answer.card} 回答没交出去：${error instanceof Error ? error.message : error}`));
-      await update((fresh) => {
-        fresh.open = fresh.open.filter((item) => item.id !== answer.card);
-        if (media.length) fresh.pending.push(...media);
-      });
+      }).then(
+        async () => {
+          await update((fresh) => {
+            fresh.open = fresh.open.filter((item) => item.id !== answer.card);
+            if (media.length) fresh.pending.push(...media);
+          });
+        },
+        (error) => {
+          recentlyUpdated.delete(answer.card);
+          log(`卡片 ${answer.card} 回答没交出去：${error instanceof Error ? error.message : error}`);
+        },
+      );
+      await Promise.all([ackTask, answerAndStateTask]);
       return;
     }
 
@@ -225,7 +261,16 @@ export default async function wecom({ hub, options, log, signal }: Context) {
       fresh.pending = [];
     });
     if (!text.trim() && !held.length) return;
-    await emit({ id: msgid || streamId(), text, detail });
+    const eventId = msgid || streamId();
+    if (progress.enabled) {
+      progress.start({
+        reqId,
+        eventId,
+        emit: () => emit({ id: eventId, text, detail }),
+      });
+    } else {
+      await emit({ id: eventId, text, detail });
+    }
   }
 
   async function grabMedia(container: any, kind: string, msgid: string): Promise<Held[]> {
@@ -264,20 +309,32 @@ export default async function wecom({ hub, options, log, signal }: Context) {
       }
       const cardId = Number(idMatch[1]);
       const choice = Number(matched[1]);
+      recentlyUpdated.add(cardId);
       const state = await readState(file);
       const found = state.open.find((item) => item.id === cardId);
       const chosen = found?.options[choice] ?? null;
-      await hub.answer(cardId, { choice, by: user, ref: found?.ref ?? `wecom-${cardId}` })
-        .catch((error) => log(`卡片 ${cardId} 按钮回答没交出去：${error instanceof Error ? error.message : error}`));
-      recentlyUpdated.add(cardId);
-      await update((fresh) => {
-        fresh.open = fresh.open.filter((item) => item.id !== cardId);
-      });
-      // Update the card in place within the 5s window so the user sees the recorded choice.
-      await conn.request("aibot_respond_update_msg", {
+      // Update the card in place within the 5s window in parallel with hub.answer / disk write.
+      // If updating fails (e.g. missed 5s window), clear recentlyUpdated so the hub's decided follow-up goes out.
+      const updateCardTask = conn.request("aibot_respond_update_msg", {
         response_type: "update_template_card",
         template_card: buildSettledCard({ id: cardId, title: found?.title ?? "", chosen, task_id: task }),
-      }, reqId).catch((error) => log(`卡片 ${cardId} 更新失败：${error instanceof Error ? error.message : error}`));
+      }, reqId).catch((error) => {
+        recentlyUpdated.delete(cardId);
+        log(`卡片 ${cardId} 更新失败：${error instanceof Error ? error.message : error}`);
+      });
+      const answerAndStateTask = hub.answer(cardId, { choice, by: user, ref: found?.ref ?? `wecom-${cardId}` })
+        .then(
+          async () => {
+            await update((fresh) => {
+              fresh.open = fresh.open.filter((item) => item.id !== cardId);
+            });
+          },
+          (error) => {
+            recentlyUpdated.delete(cardId);
+            log(`卡片 ${cardId} 按钮回答没交出去：${error instanceof Error ? error.message : error}`);
+          },
+        );
+      await Promise.all([updateCardTask, answerAndStateTask]);
       return;
     }
     // feedback_event / others: nothing to do.
@@ -288,32 +345,45 @@ export default async function wecom({ hub, options, log, signal }: Context) {
   }
 
   async function emit(task: { id: string; text: string; detail: string }) {
-    const source = await sourceKey();
-    if (!source) throw new Error("本机 config.json 里没有来源密钥（source.key），无法投递对话事件");
     const base = (str(options.hubUrl) || process.env.AGENT_AUTOLOOP_PUBLIC_URL || "http://127.0.0.1:3350").replace(/\/$/, "");
-    const response = await fetch(`${base}/v1/events`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${source}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        id: task.id,
-        type: "wecom.message",
-        summary: [...task.text].slice(0, 200).join(""),
-        detail: task.detail,
-      }),
-      signal: AbortSignal.timeout(30_000),
-    });
+    const post = async (source: string) =>
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${source}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          id: task.id,
+          type: "wecom.message",
+          summary: [...task.text].slice(0, 200).join(""),
+          detail: task.detail,
+        }),
+        signal: AbortSignal.timeout(30_000),
+      });
+    let source = await sourceKey();
+    if (!source) throw new Error("本机 config.json 里没有来源密钥（source.key），无法投递对话事件");
+    let response = await post(source);
+    if ((response.status === 401 || response.status === 403) && !str(options.sourceKey)) {
+      cachedSourceKey = "";
+      const refreshed = await sourceKey(true);
+      if (refreshed && refreshed !== source) {
+        source = refreshed;
+        response = await post(source);
+      }
+    }
     if (!response.ok) {
       const text = await response.text();
       throw new Error(`事件没交出去：${response.status} ${text.slice(0, 200)}`);
     }
   }
 
-  async function sourceKey(): Promise<string> {
+  async function sourceKey(refresh = false): Promise<string> {
     if (str(options.sourceKey)) return str(options.sourceKey);
+    if (cachedSourceKey && !refresh) return cachedSourceKey;
     try {
       const home = process.env.AGENT_AUTOLOOP_HOME || path.join(process.env.USERPROFILE || process.env.HOME || "", ".agent-autoloop");
       const config = JSON.parse(await readFile(path.join(home, "config.json"), "utf8")) as { source?: { key?: string } };
-      return config.source?.key ?? "";
+      const key = typeof config.source?.key === "string" ? config.source.key : "";
+      cachedSourceKey = key;
+      return key;
     } catch {
       return "";
     }
@@ -321,7 +391,7 @@ export default async function wecom({ hub, options, log, signal }: Context) {
 }
 
 function trackDelivery(open: OpenCard[], card: CardView): OpenCard[] {
-  if (card.state === "open") {
+  if (card.kind === "ask" && card.state === "open") {
     const ref = card.ref ?? `wecom-${card.id}`;
     return [...open.filter((item) => item.id !== card.id), { id: card.id, options: card.options, ref, title: card.title, ...(card.rule ? { rule: card.rule } : {}) }];
   }
